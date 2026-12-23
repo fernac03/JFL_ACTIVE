@@ -40,6 +40,7 @@ from homeassistant.helpers.entity import Entity
 
 
 
+from . import legacy
 from .const import (
     DATA_AD,
     DATA_REMOVE_STOP_LISTENER,
@@ -277,6 +278,73 @@ class JFLWatcher(threading.Thread):
              dispatcher_send(self.hass, SIGNAL_PANEL_MESSAGE, self)
         return
 
+    def _legacy_packet(self, conn, packet):
+        """Handle one packet from a panel with legacy firmware (see legacy.py)."""
+        kind = packet[0]
+        if kind == legacy.LOGIN:
+            conn.sendall(legacy.LOGIN_ACK)
+            self.CONF_MODELO, self.tem_eletrificador = legacy.MODELS.get(
+                packet[27], ("JFL Active", False)
+            )
+            _LOGGER.info(
+                "%s, firmware %d.%d (protocolo antigo)",
+                self.CONF_MODELO, packet[26] >> 4, packet[26] & 0x0F,
+            )
+            dispatcher_send(self.hass, CONF_MODELO, self.CONF_MODELO)
+        elif kind == legacy.KEEPALIVE:
+            conn.sendall(legacy.EVENT_ACK)
+        elif kind == legacy.EVENT:
+            conn.sendall(legacy.EVENT_ACK)
+            evento = packet[5:9].decode("ascii", "replace")
+            _LOGGER.debug("Evento %s", evento)
+            if evento in ("1130", "1134", "1137") and self.armed_away:
+                self.fire_alarm = True
+            elif evento in ("3130", "3134", "3137"):
+                self.fire_alarm = False
+            dispatcher_send(self.hass, SIGNAL_PANEL_MESSAGE, self)
+        elif kind == legacy.STATUS and legacy.checksum(packet) == 0:
+            self._legacy_status(packet)
+
+    def _legacy_status(self, packet):
+        """Update partitions, zones and battery from a legacy status packet."""
+        volts = packet[9] / 14
+        if volts > 12.5:
+            self.battery_low = False
+        elif volts < 11:
+            self.battery_low = True
+
+        partitions = packet[27:27 + legacy.PARTITIONS]
+        self.CONF_PARTITION = partitions[1] != 0
+        for number, status in enumerate(partitions, start=1):
+            self.setPartitionStatus(number, f"{status:02X}")
+        # The status is the source of truth, so the panel entity is also right
+        # after a Home Assistant restart. STAY is not known in this protocol.
+        self.armed_away = any(status & 0x0F == 2 for status in partitions)
+        self.armed_home = self.armed_night = False
+        if not self.armed_away:
+            self.fire_alarm = False
+
+        zones = packet[31:31 + legacy.ZONES]
+        self.zone_bypassed = any(
+            status & 0x0F == legacy.ZONE_INHIBITED for status in zones
+        )
+        for zone, status in enumerate(zones, start=1):
+            status &= 0x0F
+            if status == legacy.ZONE_LOW_BATTERY:
+                # Closed, but the wireless sensor needs a new battery.
+                self.zone_problems.setdefault(zone, {})["low_battery"] = True
+                self.zones_open.discard(zone)
+                self._update_ready_state()
+                dispatcher_send(self.hass, SIGNAL_ZONE_RESTORE, zone)
+            elif status == legacy.ZONE_INHIBITED:
+                self.zones_open.discard(zone)
+                self._update_ready_state()
+            elif status in (
+                legacy.ZONE_TRIGGERED, legacy.ZONE_OPEN, legacy.ZONE_CLOSED
+            ):
+                self.setZoneStatus(zone, status)
+        dispatcher_send(self.hass, SIGNAL_PANEL_MESSAGE, self)
+
     def run(self):
         """Open a connection to JFL Active."""
         device_registry = dr.async_get(self.hass)
@@ -297,6 +365,9 @@ class JFLWatcher(threading.Thread):
              conn, addr = s.accept()
              sequencial=1
              elapsed=time.time()
+             legacy_panel = False
+             legacy_buffer = b""
+             legacy_poll = 0
              with conn:
                  _LOGGER.warn("Connected by %s",addr)
                  self.text = "Connected"
@@ -313,8 +384,21 @@ class JFLWatcher(threading.Thread):
                       
                      if not queue1.empty():
                         val = queue1.get()
-                        sent = conn.send(val)
-                     if sequencial % 5 ==0:
+                        if legacy_panel:
+                           translated = legacy.translate(val)
+                           if translated is None:
+                              _LOGGER.warning("Comando sem equivalente no protocolo antigo, ignorado: %s", val.hex(" "))
+                           val = translated
+                        if val:
+                           sent = conn.send(val)
+                     if legacy_panel:
+                        if time.time() - legacy_poll > 3:
+                           legacy_poll = time.time()
+                           try:
+                              conn.send(legacy.STATUS_REQUEST)
+                           except OSError:
+                              break
+                     elif sequencial % 5 ==0:
                         message = b'\x7B\5\x02\x4D'
                         check = self.checksum(message)
                         message += check.to_bytes(1,'big')
@@ -339,6 +423,19 @@ class JFLWatcher(threading.Thread):
                         ##_LOGGER.info("dentro da conexao recebido %s" %(data))
                         ####evento
                         #_LOGGER.warn("tamanho do Pacote %s",len(data))
+                        if not legacy_panel and legacy.is_login(data):
+                            legacy_panel = True
+                        if legacy_panel:
+                            packets, legacy_buffer = legacy.split_packets(legacy_buffer + data)
+                            if packets:
+                                elapsed = time.time()
+                            try:
+                                # The login comes repeated; answer it once.
+                                for packet in dict.fromkeys(packets):
+                                    self._legacy_packet(conn, packet)
+                            except OSError:
+                                break
+                            continue
                         if len(data)==5:
                             message = b'\x7B\6\x01\x40\x01'
                             check = self.checksum(message)
