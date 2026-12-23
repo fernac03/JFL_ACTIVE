@@ -6,7 +6,7 @@ Integração com o Home Assistant para as centrais de alarme JFL da linha Active
 
 Active 8 Ultra     Placa:PCI-327  Firmare: A partir de 6.0
 
-Active 20 Ultra    Placa:PCI-327  Firmare: A partir de 6.0
+Active 20 Ultra    Placa:PCI-327  Firmare: A partir de 6.0 (5.3 pelo protocolo antigo: sem STAY, PGM e eletrificador)
 
 Active 20 Ethernet Placa:PCI-340      Firmare:A partir de 6.0
 
