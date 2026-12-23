@@ -1,6 +1,6 @@
 alarm_keypress:
   name: Key press
-  description: Send custom keypresses to the alarm.
+  description: Send a raw protocol frame to the alarm panel. The panel executes whatever is sent, including arm and disarm.
   target:
     entity:
       integration: jfl_active
@@ -8,9 +8,9 @@ alarm_keypress:
   fields:
     keypress:
       name: Key press
-      description: "String to send to the alarm panel."
+      description: "Frame in hex, without the checksum (it is added automatically)."
       required: true
-      example: "*71"
+      example: "7b 05 01 4d"
       selector:
         text:
 
