@@ -14,6 +14,7 @@ from homeassistant.const import (
     ATTR_CODE,
  )
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import entity_platform
 import homeassistant.helpers.config_validation as cv
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
@@ -281,9 +282,15 @@ class AlarmDecoderAlarmPanel(AlarmControlPanelEntity):
               self._client.put(bytes(message))
         
     def alarm_keypress(self, keypress):
-        """Send custom keypresses."""
-        if keypress:
-            self._client.send(keypress)
+        """Send a raw frame, given in hex. The XOR checksum is appended here."""
+        try:
+            message = bytes.fromhex(keypress)
+        except ValueError as err:
+            raise ServiceValidationError(
+                f"keypress must be a frame in hex, got {keypress!r}"
+            ) from err
+        if message:
+            self._client.put(message + self.checksum(message).to_bytes(1, "big"))
             
     def _validate_code(self, code, state):
         """Validate given code."""
